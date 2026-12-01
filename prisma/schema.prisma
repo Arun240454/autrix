@@ -1,0 +1,1296 @@
+// =============================================================================
+// Autrix — smart home automation platform
+// PostgreSQL (Neon serverless) + Prisma
+//
+// Conventions
+//   * ALL money is stored as integer PAISE (`...Paise Int`). Never floats.
+//     Int (int4) caps at 2,147,483,647 paise (~₹2.14 Cr) per value; Zod
+//     validators enforce MAX_PAISE (src/lib/money.ts) before anything is written.
+//   * Tax rates are stored in basis points (`gstRateBps`, 1800 = 18%).
+//   * Human-readable numbers (quoteNumber, projectCode, orderNumber,
+//     ticketNumber, invoiceNumber) come from `DocumentCounter` via an atomic
+//     INSERT ... ON CONFLICT ... RETURNING (src/lib/ids.ts). Never count()+1.
+//   * Constraints Prisma cannot express (CHECKs, partial unique indexes) live in
+//     prisma/migrations/*/migration.sql. Keep them when regenerating migrations.
+// =============================================================================
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider  = "postgresql"
+  url       = env("DATABASE_URL") // pooled Neon URL (runtime)
+  directUrl = env("DIRECT_URL") // direct Neon URL (migrations)
+}
+
+// -----------------------------------------------------------------------------
+// Enums
+// -----------------------------------------------------------------------------
+
+enum Role {
+  CLIENT
+  PARTNER
+  TECHNICIAN
+  ADMIN
+}
+
+enum OtpChannel {
+  EMAIL
+  SMS
+  WHATSAPP
+}
+
+enum OtpPurpose {
+  SIGN_IN
+  VERIFY_PHONE
+  VERIFY_EMAIL
+}
+
+enum PropertyType {
+  APARTMENT
+  BUILDER_FLOOR
+  INDEPENDENT_HOUSE
+  VILLA
+  PENTHOUSE
+  FARMHOUSE
+  OFFICE
+  HOSPITALITY
+}
+
+enum ConstructionStage {
+  NEW_BUILD
+  RETROFIT
+}
+
+/// The 8 core Autrix solutions offered in the estimator.
+enum Solution {
+  SMART_LIGHTING
+  SMART_CLIMATE
+  MOTORIZED_GATE
+  MOTORIZED_PORCH
+  CURTAINS_BLINDS
+  SAFETY_SECURITY
+  HOME_CINEMA
+  SMART_SENSORS
+}
+
+enum QuantityBasis {
+  PER_ROOM
+  PER_PROPERTY
+  PER_100_SQFT
+}
+
+enum LeadSource {
+  WEBSITE_FORM
+  ESTIMATOR
+  DEMO
+  PARTNER_REFERRAL
+  WHATSAPP
+  PHONE
+  WALK_IN
+  MIGRATED
+}
+
+enum LeadStatus {
+  NEW
+  CONTACTED
+  SURVEY_SCHEDULED
+  QUOTED
+  NEGOTIATION
+  WON
+  LOST
+}
+
+enum QuoteStatus {
+  DRAFT
+  SENT
+  ACCEPTED
+  REJECTED
+  SUPERSEDED
+  EXPIRED
+}
+
+enum SurveyStatus {
+  SCHEDULED
+  COMPLETED
+  RESCHEDULED
+  CANCELLED
+  NO_SHOW
+}
+
+enum ProjectStatus {
+  PLANNING
+  WIRING
+  INSTALLATION
+  COMMISSIONING
+  HANDED_OVER
+  ON_HOLD
+  CANCELLED
+}
+
+enum MilestoneStatus {
+  PENDING
+  IN_PROGRESS
+  DONE
+  BLOCKED
+}
+
+enum DeviceType {
+  LIGHT
+  DIMMER
+  RGB_LIGHT
+  FAN
+  AC
+  THERMOSTAT
+  CURTAIN
+  BLIND
+  GATE
+  PORCH_SHUTTER
+  LOCK
+  CAMERA
+  VIDEO_DOORBELL
+  MOTION_SENSOR
+  DOOR_SENSOR
+  SMOKE_SENSOR
+  LEAK_SENSOR
+  TEMP_HUMIDITY_SENSOR
+  SCENE_KEYPAD
+  AV_RECEIVER
+  PROJECTOR
+  SCREEN
+  OTHER
+}
+
+enum DocumentKind {
+  CAD_DRAWING
+  WIRING_DIAGRAM
+  USER_MANUAL
+  WARRANTY_CARD
+  HANDOVER_REPORT
+  OTHER
+}
+
+enum TicketSource {
+  CLIENT_PORTAL
+  IOT_AUTO_ALERT
+  ADMIN
+  PHONE
+  WHATSAPP
+}
+
+enum TicketStatus {
+  OPEN
+  ACKNOWLEDGED
+  IN_PROGRESS
+  RESOLVED
+  CLOSED
+}
+
+enum TicketPriority {
+  LOW
+  MEDIUM
+  HIGH
+  CRITICAL
+}
+
+enum HubCompatibility {
+  AUTRIX_HUB
+  KNX
+  ZIGBEE
+  Z_WAVE
+  MATTER
+  WIFI
+  AMAZON_ALEXA
+  GOOGLE_HOME
+  APPLE_HOME
+}
+
+enum OrderStatus {
+  PENDING_PAYMENT
+  PAID
+  PROCESSING
+  SHIPPED
+  DELIVERED
+  CANCELLED
+  REFUNDED
+}
+
+enum PaymentStatus {
+  CREATED
+  AUTHORIZED
+  CAPTURED
+  FAILED
+  REFUNDED
+}
+
+enum AmcStatus {
+  CREATED
+  ACTIVE
+  PAST_DUE
+  HALTED
+  CANCELLED
+  EXPIRED
+}
+
+enum PartnerType {
+  ARCHITECT
+  INTERIOR_DESIGNER
+  BUILDER
+  CONSULTANT
+}
+
+enum CommissionStatus {
+  PENDING
+  APPROVED
+  PAID
+  REVERSED
+}
+
+enum WebhookProvider {
+  RAZORPAY
+  IOT
+}
+
+enum WebhookStatus {
+  RECEIVED
+  PROCESSED
+  FAILED
+}
+
+enum ContentStatus {
+  DRAFT
+  PUBLISHED
+  ARCHIVED
+}
+
+enum ContentFormat {
+  MDX
+  HTML
+}
+
+enum ServiceSection {
+  SOLUTIONS
+  SERVICES
+}
+
+enum CounterScope {
+  QUOTE
+  PROJECT
+  ORDER
+  TICKET
+  INVOICE
+}
+
+enum NotificationChannel {
+  EMAIL
+  WHATSAPP
+  SMS
+}
+
+enum NotificationStatus {
+  QUEUED
+  SENT
+  DELIVERED
+  FAILED
+}
+
+// -----------------------------------------------------------------------------
+// Auth.js (NextAuth v5) — QA fix #1
+// -----------------------------------------------------------------------------
+
+model User {
+  id            String    @id @default(cuid())
+  name          String?
+  email         String?   @unique
+  emailVerified DateTime?
+  /// E.164, e.g. +919876543210
+  phone         String?   @unique
+  phoneVerified DateTime?
+  image         String?
+  role          Role      @default(CLIENT)
+  isActive      Boolean   @default(true)
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  accounts      Account[]
+  sessions      Session[]
+  otpChallenges OtpChallenge[]
+
+  partnerProfile    PartnerProfile?
+  leads             Lead[]            @relation("LeadClient")
+  assignedLeads     Lead[]            @relation("LeadAssignee")
+  quotesCreated     Quote[]
+  surveys           SiteSurvey[]
+  clientProjects    Project[]         @relation("ProjectClient")
+  managedProjects   Project[]         @relation("ProjectManager")
+  ticketsRaised     SupportTicket[]   @relation("TicketRaisedBy")
+  ticketsAssigned   SupportTicket[]   @relation("TicketAssignee")
+  ticketComments    TicketComment[]
+  orders            Order[]
+  documentsUploaded ProjectDocument[]
+  leadNotes         LeadNote[]
+  auditLogs         AuditLog[]
+
+  @@index([role])
+}
+
+model Account {
+  id                String  @id @default(cuid())
+  userId            String
+  type              String
+  provider          String
+  providerAccountId String
+  refresh_token     String? @db.Text
+  access_token      String? @db.Text
+  expires_at        Int?
+  token_type        String?
+  scope             String?
+  id_token          String? @db.Text
+  session_state     String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([provider, providerAccountId])
+  @@index([userId])
+}
+
+model Session {
+  id           String   @id @default(cuid())
+  sessionToken String   @unique
+  userId       String
+  expires      DateTime
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+model VerificationToken {
+  identifier String
+  token      String
+  expires    DateTime
+
+  @@unique([identifier, token])
+}
+
+/// One-time passcodes for Email / Phone (SMS, WhatsApp) sign-in.
+/// The code itself is never stored — only an HMAC-SHA256 hash.
+model OtpChallenge {
+  id          String     @id @default(cuid())
+  userId      String?
+  channel     OtpChannel
+  purpose     OtpPurpose @default(SIGN_IN)
+  /// Normalised email (lowercase) or E.164 phone number.
+  target      String
+  codeHash    String
+  attempts    Int        @default(0)
+  maxAttempts Int        @default(5)
+  expiresAt   DateTime
+  consumedAt  DateTime?
+  ipAddress   String?
+  userAgent   String?
+  createdAt   DateTime   @default(now())
+
+  user User? @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([target, channel, createdAt])
+  @@index([expiresAt])
+}
+
+// -----------------------------------------------------------------------------
+// Estimator rate card (drives BOQ calculations — no hard-coded prices)
+// -----------------------------------------------------------------------------
+
+model RateCardItem {
+  id                   String         @id @default(cuid())
+  /// Stable code, e.g. LGT-KEYPAD-6M
+  code                 String         @unique
+  /// NULL = core item (hub, programming) added whenever any solution is selected.
+  solution             Solution?
+  name                 String
+  description          String?
+  unit                 String         @default("nos")
+  hsnCode              String?
+  unitPricePaise       Int
+  quantityBasis        QuantityBasis
+  /// Units per basis (e.g. 2 keypads PER_ROOM).
+  quantityPerBasis     Int            @default(1)
+  /// Extra labour/chasing for retrofit installs, in basis points (1000 = +10%).
+  retrofitSurchargeBps Int            @default(0)
+  /// Restrict to some property types; empty = all.
+  propertyTypes        PropertyType[]
+  isActive             Boolean        @default(true)
+  sortOrder            Int            @default(0)
+  createdAt            DateTime       @default(now())
+  updatedAt            DateTime       @updatedAt
+
+  @@index([solution, isActive])
+}
+
+// -----------------------------------------------------------------------------
+// CRM: Leads, Quotes (1-to-many, versioned — QA fix #4), Site Surveys
+// -----------------------------------------------------------------------------
+
+model Lead {
+  id                  String             @id @default(cuid())
+  name                String
+  email               String?
+  phone               String
+  city                String?
+  address             String?
+  propertyType        PropertyType?
+  constructionStage   ConstructionStage?
+  roomCount           Int?
+  areaSqft            Int?
+  solutions           Solution[]
+  message             String?
+  source              LeadSource         @default(WEBSITE_FORM)
+  status              LeadStatus         @default(NEW)
+  /// Raw validated estimator payload, for audit & re-quoting.
+  estimatorInput      Json?
+  estimatedTotalPaise Int?
+  utmSource           String?
+  utmMedium           String?
+  utmCampaign         String?
+  lostReason          String?
+  clientId            String?
+  assignedToId        String?
+  partnerId           String?
+  createdAt           DateTime           @default(now())
+  updatedAt           DateTime           @updatedAt
+
+  client     User?           @relation("LeadClient", fields: [clientId], references: [id], onDelete: SetNull)
+  assignedTo User?           @relation("LeadAssignee", fields: [assignedToId], references: [id], onDelete: SetNull)
+  partner    PartnerProfile? @relation(fields: [partnerId], references: [id], onDelete: SetNull)
+
+  quotes        Quote[]
+  surveys       SiteSurvey[]
+  notes         LeadNote[]
+  project       Project?
+  commissions   CommissionLedgerEntry[]
+  notifications NotificationLog[]
+
+  @@index([status, createdAt])
+  @@index([phone])
+  @@index([partnerId])
+  @@index([assignedToId])
+}
+
+model LeadNote {
+  id        String   @id @default(cuid())
+  leadId    String
+  authorId  String?
+  body      String
+  createdAt DateTime @default(now())
+
+  lead   Lead  @relation(fields: [leadId], references: [id], onDelete: Cascade)
+  author User? @relation(fields: [authorId], references: [id], onDelete: SetNull)
+
+  @@index([leadId, createdAt])
+}
+
+/// A lead can have many quote revisions. Exactly one may be active
+/// (partial unique index "Quote_one_active_per_lead" in migration SQL).
+model Quote {
+  id                String             @id @default(cuid())
+  quoteNumber       String             @unique
+  leadId            String
+  version           Int                @default(1)
+  isActive          Boolean            @default(true)
+  status            QuoteStatus        @default(DRAFT)
+  propertyType      PropertyType?
+  constructionStage ConstructionStage?
+  subtotalPaise     Int
+  discountPaise     Int                @default(0)
+  taxablePaise      Int
+  gstRateBps        Int                @default(1800)
+  gstPaise          Int
+  totalPaise        Int
+  validUntil        DateTime?
+  notes             String?
+  pdfUrl            String?
+  sentAt            DateTime?
+  acceptedAt        DateTime?
+  createdById       String?
+  createdAt         DateTime           @default(now())
+  updatedAt         DateTime           @updatedAt
+
+  lead      Lead        @relation(fields: [leadId], references: [id], onDelete: Cascade)
+  createdBy User?       @relation(fields: [createdById], references: [id], onDelete: SetNull)
+  items     QuoteItem[]
+
+  @@unique([leadId, version])
+  @@index([leadId, isActive])
+}
+
+model QuoteItem {
+  id             String   @id @default(cuid())
+  quoteId        String
+  solution       Solution
+  rateCardCode   String?
+  description    String
+  roomName       String?
+  unit           String   @default("nos")
+  hsnCode        String?
+  quantity       Int
+  unitPricePaise Int
+  lineTotalPaise Int
+  sortOrder      Int      @default(0)
+
+  quote Quote @relation(fields: [quoteId], references: [id], onDelete: Cascade)
+
+  @@index([quoteId])
+}
+
+model SiteSurvey {
+  id           String       @id @default(cuid())
+  leadId       String
+  technicianId String?
+  scheduledAt  DateTime
+  durationMins Int          @default(60)
+  address      String
+  status       SurveyStatus @default(SCHEDULED)
+  findings     String?
+  completedAt  DateTime?
+  createdAt    DateTime     @default(now())
+  updatedAt    DateTime     @updatedAt
+
+  lead       Lead  @relation(fields: [leadId], references: [id], onDelete: Cascade)
+  technician User? @relation(fields: [technicianId], references: [id], onDelete: SetNull)
+
+  @@index([scheduledAt])
+  @@index([technicianId, scheduledAt])
+}
+
+// -----------------------------------------------------------------------------
+// Projects, Rooms, Milestones, Documents
+// -----------------------------------------------------------------------------
+
+model Project {
+  id                 String        @id @default(cuid())
+  projectCode        String        @unique
+  name               String
+  clientId           String
+  managerId          String?
+  leadId             String?       @unique
+  /// MQTT namespace: every device topic MUST start with `autrix/${iotHomeId}/`.
+  /// cuid => [a-z0-9] only, so it never contains MQTT wildcards (+ #) or '/'.
+  iotHomeId          String        @unique @default(cuid())
+  siteAddress        String
+  city               String        @default("Delhi")
+  /// GST state code for place of supply (07 = Delhi).
+  stateCode          String        @default("07")
+  status             ProjectStatus @default(PLANNING)
+  contractValuePaise Int           @default(0)
+  startDate          DateTime?
+  handoverDate       DateTime?
+  createdAt          DateTime      @default(now())
+  updatedAt          DateTime      @updatedAt
+
+  client  User  @relation("ProjectClient", fields: [clientId], references: [id], onDelete: Restrict)
+  manager User? @relation("ProjectManager", fields: [managerId], references: [id], onDelete: SetNull)
+  lead    Lead? @relation(fields: [leadId], references: [id], onDelete: SetNull)
+
+  rooms            Room[]
+  gateways         Gateway[]
+  devices          Device[]
+  milestones       Milestone[]
+  documents        ProjectDocument[]
+  tickets          SupportTicket[]
+  warranties       Warranty[]
+  amcSubscriptions AmcSubscription[]
+  invoices         Invoice[]
+  commissions      CommissionLedgerEntry[]
+
+  @@index([clientId])
+  @@index([status])
+}
+
+model Room {
+  id        String  @id @default(cuid())
+  projectId String
+  name      String
+  /// MQTT-safe slug, used as topic segment: autrix/{home}/{room}/...
+  slug      String
+  floor     String?
+  sortOrder Int     @default(0)
+
+  project Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  devices Device[]
+
+  @@unique([projectId, slug])
+}
+
+model Milestone {
+  id          String          @id @default(cuid())
+  projectId   String
+  title       String
+  description String?
+  status      MilestoneStatus @default(PENDING)
+  sortOrder   Int             @default(0)
+  dueDate     DateTime?
+  completedAt DateTime?
+
+  project Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  @@index([projectId, sortOrder])
+}
+
+/// CAD / wiring PDFs etc. Stored privately in Cloudflare R2; served via
+/// short-lived presigned URLs after an ownership check.
+model ProjectDocument {
+  id           String       @id @default(cuid())
+  projectId    String
+  kind         DocumentKind
+  title        String
+  r2Key        String       @unique
+  mimeType     String       @default("application/pdf")
+  sizeBytes    Int
+  version      Int          @default(1)
+  uploadedById String?
+  createdAt    DateTime     @default(now())
+
+  project    Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  uploadedBy User?   @relation(fields: [uploadedById], references: [id], onDelete: SetNull)
+
+  @@index([projectId, kind])
+}
+
+// -----------------------------------------------------------------------------
+// IoT: Gateways (QA fix #2) & Devices (QA fix #7)
+// -----------------------------------------------------------------------------
+
+model Gateway {
+  id              String    @id @default(cuid())
+  /// Hardware / MQTT client id of the on-site hub. Referenced by Device and
+  /// SupportTicket so IoT webhooks can be matched without a lookup.
+  gatewayId       String    @unique
+  projectId       String
+  name            String    @default("Main Hub")
+  isOnline        Boolean   @default(false)
+  lastHeartbeatAt DateTime?
+  firmwareVersion String?
+  /// bcrypt/argon2 hash of the gateway's MQTT password (EMQX auth via bridge).
+  secretHash      String?
+  provisionedAt   DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  project Project         @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  devices Device[]
+  tickets SupportTicket[]
+
+  @@index([projectId])
+  @@index([isOnline, lastHeartbeatAt])
+}
+
+model Device {
+  id           String     @id @default(cuid())
+  projectId    String
+  roomId       String?
+  /// Hardware gateway id (Gateway.gatewayId).
+  gatewayId    String?
+  productId    String?
+  name         String
+  type         DeviceType
+  /// Globally unique; validated by Zod to start with `autrix/${project.iotHomeId}/`.
+  mqttTopic    String     @unique
+  /// e.g. { "dimmable": true, "min": 0, "max": 100 }
+  capabilities Json       @default("{}")
+  /// Last reported state, e.g. { "on": true, "level": 70 }
+  state        Json       @default("{}")
+  isOnline     Boolean    @default(false)
+  lastSeenAt   DateTime?
+  serialNumber String?    @unique
+  firmware     String?
+  createdAt    DateTime   @default(now())
+  updatedAt    DateTime   @updatedAt
+
+  project   Project           @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  room      Room?             @relation(fields: [roomId], references: [id], onDelete: SetNull)
+  gateway   Gateway?          @relation(fields: [gatewayId], references: [gatewayId], onDelete: SetNull)
+  product   Product?          @relation(fields: [productId], references: [id], onDelete: SetNull)
+  telemetry DeviceTelemetry[]
+  tickets   SupportTicket[]
+  warranty  Warranty?
+
+  @@index([projectId])
+  @@index([gatewayId])
+  @@index([roomId])
+}
+
+/// Down-sampled telemetry (the bridge aggregates before writing).
+model DeviceTelemetry {
+  id         String   @id @default(cuid())
+  deviceId   String
+  metric     String
+  value      Float
+  recordedAt DateTime @default(now())
+
+  device Device @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+
+  @@index([deviceId, metric, recordedAt])
+}
+
+// -----------------------------------------------------------------------------
+// Support tickets & 48-hr SLA
+// -----------------------------------------------------------------------------
+
+model SupportTicket {
+  id                  String         @id @default(cuid())
+  ticketNumber        String         @unique
+  projectId           String
+  /// Hardware gateway id (Gateway.gatewayId).
+  gatewayId           String?
+  deviceId            String?
+  raisedById          String?
+  assignedToId        String?
+  source              TicketSource   @default(CLIENT_PORTAL)
+  status              TicketStatus   @default(OPEN)
+  priority            TicketPriority @default(MEDIUM)
+  subject             String
+  description         String
+  slaHours            Int            @default(48)
+  slaDueAt            DateTime
+  firstResponseAt     DateTime?
+  resolvedAt          DateTime?
+  slaBreachedAt       DateTime?
+  slaBreachNotifiedAt DateTime?
+  /// IoT dedup key (QA fix #2): `iot:${projectId}:${gatewayId}` while an
+  /// IOT_AUTO_ALERT ticket is open; set to NULL on RESOLVED/CLOSED.
+  /// UNIQUE + NULLs-allowed => at most one open auto-ticket per project+gateway,
+  /// enforced by the database even under concurrent webhooks.
+  openAlertKey        String?        @unique
+  alertCount          Int            @default(1)
+  lastAlertAt         DateTime?
+  createdAt           DateTime       @default(now())
+  updatedAt           DateTime       @updatedAt
+
+  project    Project         @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  gateway    Gateway?        @relation(fields: [gatewayId], references: [gatewayId], onDelete: SetNull)
+  device     Device?         @relation(fields: [deviceId], references: [id], onDelete: SetNull)
+  raisedBy   User?           @relation("TicketRaisedBy", fields: [raisedById], references: [id], onDelete: SetNull)
+  assignedTo User?           @relation("TicketAssignee", fields: [assignedToId], references: [id], onDelete: SetNull)
+  comments   TicketComment[]
+
+  @@index([status, slaDueAt])
+  @@index([projectId, status])
+  @@index([projectId, gatewayId, source, status])
+}
+
+model TicketComment {
+  id         String   @id @default(cuid())
+  ticketId   String
+  authorId   String?
+  body       String
+  isInternal Boolean  @default(false)
+  createdAt  DateTime @default(now())
+
+  ticket SupportTicket @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+  author User?         @relation(fields: [authorId], references: [id], onDelete: SetNull)
+
+  @@index([ticketId, createdAt])
+}
+
+// -----------------------------------------------------------------------------
+// Warranty & AMC
+// -----------------------------------------------------------------------------
+
+model Warranty {
+  id           String   @id @default(cuid())
+  projectId    String?
+  deviceId     String?  @unique
+  orderItemId  String?  @unique
+  productId    String?
+  serialNumber String?
+  startsAt     DateTime
+  endsAt       DateTime
+  terms        String?
+  createdAt    DateTime @default(now())
+
+  project   Project?   @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  device    Device?    @relation(fields: [deviceId], references: [id], onDelete: SetNull)
+  orderItem OrderItem? @relation(fields: [orderItemId], references: [id], onDelete: SetNull)
+  product   Product?   @relation(fields: [productId], references: [id], onDelete: SetNull)
+
+  @@index([projectId])
+  @@index([endsAt])
+}
+
+model AmcPlan {
+  id             String   @id @default(cuid())
+  code           String   @unique
+  name           String
+  description    String?
+  /// Pre-GST price per billing period.
+  pricePaise     Int
+  gstRateBps     Int      @default(1800)
+  intervalMonths Int      @default(12)
+  slaHours       Int      @default(48)
+  visitsPerYear  Int      @default(4)
+  features       String[]
+  razorpayPlanId String?  @unique
+  isActive       Boolean  @default(true)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  subscriptions AmcSubscription[]
+}
+
+model AmcSubscription {
+  id                     String    @id @default(cuid())
+  projectId              String
+  planId                 String
+  status                 AmcStatus @default(CREATED)
+  razorpaySubscriptionId String?   @unique
+  currentPeriodStart     DateTime?
+  currentPeriodEnd       DateTime?
+  renewalReminderSentAt  DateTime?
+  cancelledAt            DateTime?
+  createdAt              DateTime  @default(now())
+  updatedAt              DateTime  @updatedAt
+
+  project  Project   @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  plan     AmcPlan   @relation(fields: [planId], references: [id], onDelete: Restrict)
+  payments Payment[]
+  invoices Invoice[]
+
+  @@index([projectId])
+  @@index([status, currentPeriodEnd])
+}
+
+// -----------------------------------------------------------------------------
+// Shop: Catalog, Orders, Payments, GST Invoices (QA fix #3)
+// -----------------------------------------------------------------------------
+
+model ProductCategory {
+  id          String    @id @default(cuid())
+  slug        String    @unique
+  name        String
+  description String?
+  sortOrder   Int       @default(0)
+  products    Product[]
+}
+
+model Product {
+  id             String             @id @default(cuid())
+  sku            String             @unique
+  slug           String             @unique
+  name           String
+  description    String
+  categoryId     String?
+  /// Pre-GST selling price.
+  pricePaise     Int
+  /// Pre-GST MRP for strike-through display.
+  mrpPaise       Int?
+  gstRateBps     Int                @default(1800)
+  hsnCode        String
+  /// CHECK (stock >= 0) in migration SQL. Decrement ONLY via
+  /// updateMany({ where: { id, stock: { gte: qty } }, data: { stock: { decrement: qty } } })
+  /// inside prisma.$transaction.
+  stock          Int                @default(0)
+  compatibleHubs HubCompatibility[]
+  images         String[]
+  specSheetUrl   String?
+  warrantyMonths Int                @default(12)
+  isActive       Boolean            @default(true)
+  createdAt      DateTime           @default(now())
+  updatedAt      DateTime           @updatedAt
+
+  category   ProductCategory? @relation(fields: [categoryId], references: [id], onDelete: SetNull)
+  orderItems OrderItem[]
+  devices    Device[]
+  warranties Warranty[]
+  specSheets SpecSheet[]
+
+  @@index([categoryId, isActive])
+}
+
+model Order {
+  id                     String      @id @default(cuid())
+  orderNumber            String      @unique
+  userId                 String?
+  email                  String
+  phone                  String
+  customerName           String
+  /// { line1, line2, city, state, pincode }
+  shippingAddress        Json
+  billingAddress         Json?
+  buyerGstin             String?
+  /// GST state code of place of supply. Same as seller (07) => CGST+SGST, else IGST.
+  placeOfSupplyStateCode String
+  status                 OrderStatus @default(PENDING_PAYMENT)
+  subtotalPaise          Int
+  shippingPaise          Int         @default(0)
+  taxablePaise           Int
+  cgstPaise              Int         @default(0)
+  sgstPaise              Int         @default(0)
+  igstPaise              Int         @default(0)
+  gstPaise               Int
+  totalPaise             Int
+  razorpayOrderId        String?     @unique
+  paidAt                 DateTime?
+  shippedAt              DateTime?
+  trackingNumber         String?
+  createdAt              DateTime    @default(now())
+  updatedAt              DateTime    @updatedAt
+
+  user        User?                   @relation(fields: [userId], references: [id], onDelete: SetNull)
+  items       OrderItem[]
+  payments    Payment[]
+  invoice     Invoice?
+  commissions CommissionLedgerEntry[]
+
+  @@index([userId])
+  @@index([status, createdAt])
+}
+
+model OrderItem {
+  id             String @id @default(cuid())
+  orderId        String
+  productId      String
+  sku            String
+  name           String
+  hsnCode        String
+  quantity       Int
+  unitPricePaise Int
+  gstRateBps     Int
+  taxablePaise   Int
+  gstPaise       Int
+  totalPaise     Int
+
+  order    Order     @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  product  Product   @relation(fields: [productId], references: [id], onDelete: Restrict)
+  warranty Warranty?
+
+  @@index([orderId])
+}
+
+model Payment {
+  id                String        @id @default(cuid())
+  razorpayPaymentId String        @unique
+  orderId           String?
+  amcSubscriptionId String?
+  amountPaise       Int
+  currency          String        @default("INR")
+  status            PaymentStatus
+  method            String?
+  errorCode         String?
+  errorDescription  String?
+  capturedAt        DateTime?
+  createdAt         DateTime      @default(now())
+  updatedAt         DateTime      @updatedAt
+
+  order           Order?           @relation(fields: [orderId], references: [id], onDelete: SetNull)
+  amcSubscription AmcSubscription? @relation(fields: [amcSubscriptionId], references: [id], onDelete: SetNull)
+
+  @@index([orderId])
+  @@index([amcSubscriptionId])
+}
+
+/// Tax invoice. invoiceNumber is consecutive per Indian financial year and
+/// at most 16 chars (GST Rule 46), e.g. "AUT/2627/000123".
+model Invoice {
+  id                     String   @id @default(cuid())
+  invoiceNumber          String   @unique
+  fiscalYear             Int
+  orderId                String?  @unique
+  amcSubscriptionId      String?
+  projectId              String?
+  buyerName              String
+  buyerGstin             String?
+  buyerAddress           Json
+  placeOfSupplyStateCode String
+  /// Snapshot of line items as rendered on the PDF.
+  lines                  Json
+  taxablePaise           Int
+  cgstPaise              Int      @default(0)
+  sgstPaise              Int      @default(0)
+  igstPaise              Int      @default(0)
+  gstPaise               Int
+  totalPaise             Int
+  pdfR2Key               String?
+  issuedAt               DateTime @default(now())
+
+  order           Order?           @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  amcSubscription AmcSubscription? @relation(fields: [amcSubscriptionId], references: [id], onDelete: Restrict)
+  project         Project?         @relation(fields: [projectId], references: [id], onDelete: Restrict)
+
+  @@index([fiscalYear])
+}
+
+// -----------------------------------------------------------------------------
+// Partners (Architects / Interior Designers)
+// -----------------------------------------------------------------------------
+
+model PartnerProfile {
+  id                String      @id @default(cuid())
+  userId            String      @unique
+  type              PartnerType
+  firmName          String
+  gstin             String?
+  pan               String?
+  city              String?
+  referralCode      String      @unique
+  /// Commission in basis points of the taxable project value (500 = 5%).
+  commissionRateBps Int         @default(500)
+  isVerified        Boolean     @default(false)
+  createdAt         DateTime    @default(now())
+  updatedAt         DateTime    @updatedAt
+
+  user        User                    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  leads       Lead[]
+  commissions CommissionLedgerEntry[]
+}
+
+/// Append-only commission ledger. Reversals are negative entries.
+model CommissionLedgerEntry {
+  id              String           @id @default(cuid())
+  partnerId       String
+  leadId          String?
+  projectId       String?
+  orderId         String?
+  amountPaise     Int
+  status          CommissionStatus @default(PENDING)
+  description     String
+  payoutReference String?
+  paidAt          DateTime?
+  createdAt       DateTime         @default(now())
+
+  partner PartnerProfile @relation(fields: [partnerId], references: [id], onDelete: Restrict)
+  lead    Lead?          @relation(fields: [leadId], references: [id], onDelete: SetNull)
+  project Project?       @relation(fields: [projectId], references: [id], onDelete: SetNull)
+  order   Order?         @relation(fields: [orderId], references: [id], onDelete: SetNull)
+
+  @@index([partnerId, createdAt])
+}
+
+model SpecSheet {
+  id        String   @id @default(cuid())
+  title     String
+  category  String
+  productId String?
+  fileUrl   String
+  isPublic  Boolean  @default(false)
+  createdAt DateTime @default(now())
+
+  product Product? @relation(fields: [productId], references: [id], onDelete: SetNull)
+}
+
+// -----------------------------------------------------------------------------
+// Idempotency (QA fix #3), rate limiting, numbering (QA fix #8)
+// -----------------------------------------------------------------------------
+
+model WebhookEvent {
+  id              String          @id @default(cuid())
+  provider        WebhookProvider
+  /// Razorpay: x-razorpay-event-id header. IoT: bridge-generated event UUID.
+  providerEventId String          @unique
+  eventType       String
+  payload         Json
+  status          WebhookStatus   @default(RECEIVED)
+  error           String?
+  receivedAt      DateTime        @default(now())
+  processedAt     DateTime?
+
+  @@index([provider, eventType, receivedAt])
+}
+
+/// Fixed-window rate limit buckets in Postgres (shared across serverless
+/// instances). key e.g. "demo-token:ip:203.0.113.7".
+model RateLimitBucket {
+  key         String   @id
+  count       Int      @default(0)
+  windowStart DateTime
+  expiresAt   DateTime
+
+  @@index([expiresAt])
+}
+
+/// Atomic per-financial-year counters. Incremented ONLY with
+/// INSERT ... ON CONFLICT DO UPDATE ... RETURNING (src/lib/ids.ts).
+model DocumentCounter {
+  scope      CounterScope
+  /// Indian FY start year (FY 2026-27 => 2026).
+  fiscalYear Int
+  value      Int          @default(0)
+
+  @@id([scope, fiscalYear])
+}
+
+// -----------------------------------------------------------------------------
+// SEO CMS (QA fix #6)
+// Shared SEO fields: metaTitle, metaDescription, canonicalUrl, ogTitle,
+// ogDescription, ogImageUrl, h1, jsonLd, legacyUrl, noindex.
+// -----------------------------------------------------------------------------
+
+model BlogPost {
+  id              String        @id @default(cuid())
+  slug            String        @unique
+  title           String
+  excerpt         String?
+  body            String        @db.Text
+  format          ContentFormat @default(MDX)
+  coverImageUrl   String?
+  authorName      String        @default("Team Autrix")
+  tags            String[]
+  status          ContentStatus @default(DRAFT)
+  publishedAt     DateTime?
+  readingMinutes  Int?
+  metaTitle       String?
+  metaDescription String?
+  canonicalUrl    String?
+  ogTitle         String?
+  ogDescription   String?
+  ogImageUrl      String?
+  h1              String?
+  jsonLd          Json?
+  legacyUrl       String?       @unique
+  noindex         Boolean       @default(false)
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+
+  @@index([status, publishedAt])
+}
+
+model CaseStudy {
+  id              String        @id @default(cuid())
+  slug            String        @unique
+  title           String
+  location        String?
+  propertyType    PropertyType?
+  solutions       Solution[]
+  summary         String?
+  body            String        @db.Text
+  format          ContentFormat @default(MDX)
+  coverImageUrl   String?
+  gallery         String[]
+  videoUrl        String?
+  /// e.g. [{ "label": "Devices", "value": "142" }]
+  highlights      Json?
+  status          ContentStatus @default(DRAFT)
+  publishedAt     DateTime?
+  sortOrder       Int           @default(0)
+  metaTitle       String?
+  metaDescription String?
+  canonicalUrl    String?
+  ogTitle         String?
+  ogDescription   String?
+  ogImageUrl      String?
+  h1              String?
+  jsonLd          Json?
+  legacyUrl       String?       @unique
+  noindex         Boolean       @default(false)
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+
+  @@index([status, sortOrder])
+}
+
+model ServicePage {
+  id              String         @id @default(cuid())
+  /// URL section: SOLUTIONS => /solutions/[slug] (live legacy URLs), SERVICES => /services/[slug]
+  section         ServiceSection @default(SOLUTIONS)
+  slug            String
+  title           String
+  solution        Solution?
+  summary         String?
+  body            String         @db.Text
+  format          ContentFormat  @default(MDX)
+  heroImageUrl    String?
+  heroVideoUrl    String?
+  /// [{ "title": "...", "description": "...", "icon": "..." }]
+  features        Json?
+  /// [{ "q": "...", "a": "..." }] — also emitted as FAQPage JSON-LD.
+  faqs            Json?
+  status          ContentStatus  @default(DRAFT)
+  sortOrder       Int            @default(0)
+  metaTitle       String?
+  metaDescription String?
+  canonicalUrl    String?
+  ogTitle         String?
+  ogDescription   String?
+  ogImageUrl      String?
+  h1              String?
+  jsonLd          Json?
+  legacyUrl       String?        @unique
+  noindex         Boolean        @default(false)
+  createdAt       DateTime       @default(now())
+  updatedAt       DateTime       @updatedAt
+
+  @@unique([section, slug])
+  @@index([status, sortOrder])
+}
+
+model SpacePage {
+  id              String        @id @default(cuid())
+  slug            String        @unique
+  title           String
+  summary         String?
+  body            String        @db.Text
+  format          ContentFormat @default(MDX)
+  heroImageUrl    String?
+  gallery         String[]
+  solutions       Solution[]
+  features        Json?
+  faqs            Json?
+  status          ContentStatus @default(DRAFT)
+  sortOrder       Int           @default(0)
+  metaTitle       String?
+  metaDescription String?
+  canonicalUrl    String?
+  ogTitle         String?
+  ogDescription   String?
+  ogImageUrl      String?
+  h1              String?
+  jsonLd          Json?
+  legacyUrl       String?       @unique
+  noindex         Boolean       @default(false)
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+
+  @@index([status, sortOrder])
+}
+
+// -----------------------------------------------------------------------------
+// Notifications & audit
+// -----------------------------------------------------------------------------
+
+model NotificationLog {
+  id                String              @id @default(cuid())
+  channel           NotificationChannel
+  recipient         String
+  template          String
+  status            NotificationStatus  @default(QUEUED)
+  providerMessageId String?
+  error             String?
+  leadId            String?
+  createdAt         DateTime            @default(now())
+
+  lead Lead? @relation(fields: [leadId], references: [id], onDelete: SetNull)
+
+  @@index([leadId])
+  @@index([status, createdAt])
+}
+
+model AuditLog {
+  id         String   @id @default(cuid())
+  actorId    String?
+  action     String
+  entityType String
+  entityId   String
+  diff       Json?
+  ipAddress  String?
+  createdAt  DateTime @default(now())
+
+  actor User? @relation(fields: [actorId], references: [id], onDelete: SetNull)
+
+  @@index([entityType, entityId])
+  @@index([actorId, createdAt])
+}
